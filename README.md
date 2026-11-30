@@ -19,3 +19,5 @@ python -m pip install -r requirements.txt
 Select the stock together, then set TICKER in config/parameters.py.
 The modules are initial scaffolding, not implemented models. See docs/conventions.md before coding.
 Raw market data, generated results and secrets should not be committed.
+
+Layer 1, options (Person B): `python -m scripts.socle1_options --ticker XXXX` — see docs/options_socle1.md.
