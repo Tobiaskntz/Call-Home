@@ -1,5 +1,5 @@
 """Shared research assumptions. Agree changes together."""
-TICKER = None  # US mid-cap to be selected jointly
+TICKER = "AAPL"  # Apple (US mega-cap); configurable research universe
 DATA_START = "2010-01-01"
 DATA_END = "2025-12-31"  # inclusive; yfinance end parameter is exclusive
 WINDOW_START = "2012-01-01"

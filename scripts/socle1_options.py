@@ -44,7 +44,11 @@ MONEYNESS_BUCKETS = [0.75, 0.85, 0.95, 1.05, 1.15, 1.25]
 
 # --------------------------------------------------------------------------- data
 def download_histories(ticker: str, end=None) -> dict:
-    """Unadjusted stock Close + Dividends, and ^VIX, ^GSPC, ^IRX closes."""
+    """Unadjusted stock Close + Dividends, and ^VIX, ^GSPC, ^IRX closes, up to today.
+
+    Separate from data/download_data.py (Person A), which stops at DATA_END: today's
+    chain needs today's spot, rate and VIX. Same Yahoo fields and units as A's files.
+    """
     import yfinance as yf
 
     end = pd.Timestamp(end or date.today()) + pd.Timedelta(days=1)  # yfinance end is exclusive
@@ -135,6 +139,10 @@ def run_analysis(chain_raw: pd.DataFrame, hist: dict, ticker: str, asof: str,
     r = float(irx_to_continuous(hist["irx"].loc[:asof_ts].iloc[-1]))
     q = trailing_dividend_yield(hist["dividends"], hist["close"], asof_ts)
 
+    zero_bid = float((chain_raw["bid"] <= 0).mean())
+    if zero_bid > 0.5:
+        print(f"WARNING: {zero_bid:.0%} of quotes have no bid. The US market is probably closed; "
+              "re-run between 15:30 and 22:00 (Paris time) for usable bid-ask quotes.")
     chain = clean_chain(chain_raw)
     chain_iv = add_implied_vols(chain, r, q)
     otm = otm_quotes(chain_iv)
@@ -145,8 +153,9 @@ def run_analysis(chain_raw: pd.DataFrame, hist: dict, ticker: str, asof: str,
     spreads = spread_stats(chain)
     steps = strike_steps(chain_raw)
 
+    # lag=0: today's chain is compared with a proxy that uses today's close as well
     proxy = implied_vol_proxy(hist["close"].loc[:asof_ts], hist["vix"].loc[:asof_ts],
-                              hist["market"].loc[:asof_ts])
+                              hist["market"].loc[:asof_ts], lag=0)
     atm_1m = float(fits.iloc[0]["atm"])
     proxy_cmp = compare_to_today(proxy, atm_1m)
 
@@ -168,9 +177,67 @@ def run_analysis(chain_raw: pd.DataFrame, hist: dict, ticker: str, asof: str,
     summary.to_csv(csv_dir / f"socle1_summary_{tag}.csv", header=["value"])
     outputs["summary"] = summary
 
+    write_report(outputs, csv_dir.parent / f"socle1_report_{tag}.md")
+
     if fig_dir is not None:
         make_figures(otm, fits, detail, collars, proxy, atm_1m, put_ratio, fig_dir, tag)
     return outputs
+
+
+def _md(df: pd.DataFrame) -> str:
+    """Plain markdown table (no tabulate dependency)."""
+    cols = list(df.columns)
+    lines = ["| " + " | ".join(map(str, cols)) + " |", "|" + "---|" * len(cols)]
+    for _, row in df.iterrows():
+        lines.append("| " + " | ".join(f"{v:.4g}" if isinstance(v, float) else str(v) for v in row) + " |")
+    return "\n".join(lines)
+
+
+def write_report(out: dict, path: Path) -> None:
+    """Key layer-1 numbers for the end-of-layer synthesis with Person A."""
+    s = out["summary"]
+    fits = out["smile_fits"].assign(atm_pct=lambda d: d["atm"] * 100)[
+        ["days", "atm_pct", "skew_90_110_pts", "rmse_vol_pts", "n_quotes"]]
+    spreads = out["spreads"].pivot_table(index="days", columns="type", values="median").mul(100).round(1)
+    spreads.columns = [f"spread_median_{c}_pct" for c in spreads.columns]
+    steps = out["strike_steps"][["days", "step", "step_pct_spot"]]
+    col = out["collars"]
+    model = col[(col["source"] == "model")][["days", "scenario", "put_strike", "call_strike", "cap_pct",
+                                              "net_premium", "cost_per_share"]].copy()
+    model["cap_pct"] *= 100
+    market = col[col["source"] == "market"][["days", "put_strike", "put_ask", "call_strike", "call_bid",
+                                              "cap_pct", "net_premium"]].copy()
+    market["cap_pct"] *= 100
+    err = out["bs_vs_market"].groupby("days")[[c for c in out["bs_vs_market"].columns
+                                                if c.startswith("err_")]].apply(lambda d: d.abs().median())
+    text = f"""# Layer 1 — options ({s['ticker']}, {s['asof']})
+
+Spot {s['spot']:.2f} USD · r = {s['r_cont']:.2%} (^IRX, continuous) · q = {s['q_cont']:.2%} · put at {s['put_ratio']:.0%}
+
+## Smile of the day
+{_md(fits)}
+
+## Bid-ask spreads (median, % of mid) and strike steps
+{_md(spreads.reset_index())}
+
+{_md(steps)}
+
+## Historical implied-vol proxy vs today
+- 1-month ATM vol (market): {s['atm_iv_market']:.1%}
+- Proxy today: {s['iv_proxy_today']:.1%} (error {s['proxy_error_pts']:+.1f} vol pts); 63-day realised vol: {s['stock_rv_today']:.1%}
+- Market ATM vol / realised vol: {s['market_iv_over_rv']:.2f}; share of past proxy values below today's market vol: {s['proxy_percentile_of_market_iv']:.0%}
+
+## Black-Scholes vs market (median absolute error, % of mid, OTM quotes)
+{_md(err.round(1).reset_index())}
+
+## Zero-cost collar of the day (per share; cap in % above spot)
+Model (fitted smile, listed strikes, residual premium to cash):
+{_md(model)}
+
+Market quotes (put bought at ask, call sold at bid):
+{_md(market)}
+"""
+    path.write_text(text, encoding="utf-8")
 
 
 # --------------------------------------------------------------------------- figures
@@ -263,6 +330,7 @@ def main() -> None:
     pd.set_option("display.width", 160)
     print(out["summary"].to_string())
     print("\nSmiles:\n", out["smile_fits"].round(4).to_string(index=False))
+    print(f"\nReport: {CSV_DIR.parent / f'socle1_report_{ticker}_{asof}.md'}")
     print("\nCollars:\n", out["collars"][["days", "source", "scenario", "put_strike", "call_strike",
                                            "floor_pct", "cap_pct", "net_premium"]].round(4).to_string(index=False))
 

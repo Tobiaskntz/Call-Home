@@ -3,11 +3,10 @@
 Run (needs network; Yahoo is the only source):
 
 ```bash
-python -m scripts.socle1_options --ticker XXXX
+python -m scripts.socle1_options            # TICKER = AAPL from config
 # re-run on the same snapshot later:
-python -m scripts.socle1_options --ticker XXXX \
-    --snapshot data/raw/options_chain_XXXX_YYYY-MM-DD.csv \
-    --histories data/raw/histories_XXXX_YYYY-MM-DD.csv
+python -m scripts.socle1_options --snapshot data/raw/options_chain_AAPL_YYYY-MM-DD.csv \
+    --histories data/raw/histories_AAPL_YYYY-MM-DD.csv
 python -m pytest tests/test_options.py
 ```
 
@@ -21,7 +20,7 @@ python -m pytest tests/test_options.py
 | `options/vol_proxy.py` | Historical IV proxy = stock RV(63d) × VIX / S&P 500 RV(63d); fixed-premium variants |
 | `options/collar.py` | Zero-cost call strike, rounding to listed strike, transaction costs, proportional close-out, market-quote collar, payoff |
 | `options/assumptions.py` | B-side parameters (maturities, filters, skew multipliers, contract size, commission) |
-| `scripts/socle1_options.py` | Full layer-1 pipeline: CSVs in `results/csv`, figures in `results/figures` |
+| `scripts/socle1_options.py` | Full layer-1 pipeline: CSVs in `results/csv`, figures in `results/figures`, key numbers in `results/socle1_report_*.md` |
 
 ## Methodological choices
 
@@ -32,6 +31,8 @@ python -m pytest tests/test_options.py
 - **Zero-cost collar**: put at `BASE_PUT_RATIO × S` rounded to the nearest listed put; call strike solved so that its premium finances the put; rounded to the nearest listed call strike; the premium residual (call − put) goes to the cash pocket. The market version buys the put at the ask and sells the call whose bid is closest to that ask.
 - **Close-out**: when A sells shares, B closes `contracts × shares_sold / shares_before`, at mid ± half-spread. Fees are reported separately (`frais_options`).
 - **Black-Scholes vs market**: errors in % of mid for four vol inputs (fitted smile, flat ATM, historical RV 63d, proxy), by maturity, type and moneyness bucket.
+- **Data**: the script downloads its own history up to today (A's `data/download_data.py` stops at `DATA_END`), with the same Yahoo fields and units (split-adjusted `Close`, `Dividends`, ^IRX discount yield converted exactly as in `data/clean_data.py`).
+- **Point in time**: the vol proxy uses closes up to t-1 by default (`lag=1`), like A's `adv_20` and `vol_daily_20`. Only today's comparison uses `lag=0`.
 - **Limits**: European pricing of American options (binomial check in layer 3); a single ^IRX rate for all maturities; continuous dividend yield instead of discrete dividends; quotes and spot not perfectly synchronous outside market hours (run the script during US trading hours if possible).
 
 ## To validate with A at the end of layer 1
@@ -39,4 +40,5 @@ python -m pytest tests/test_options.py
 1. Skew multipliers (0.5 / 1 / 1.5) and use of the smile of the maturity closest to the monthly roll (≈ 30 days) in layer 2.
 2. Cost convention: half-spread per trade + commission (0 by default).
 3. Fractional contracts (theoretical cash settlement) vs whole contracts.
-4. Owner of the cash pocket interest (convention file: "agree a single owner").
+4. Cash ownership. Proposal consistent with A's ledger (`execution/reinvestment.py`): dividends stay with A (already in A's ledger); the option cash pocket (residual premiums, close-out cash, fees) and its interest at `risk_free_cc_prev` belong to B. A's ledger has no interest, so nothing is counted twice.
+5. Vol input for layer 2: A uses 20-day vol on total returns for impact; B uses a 63-day proxy for pricing. Both are kept, each for its own use.

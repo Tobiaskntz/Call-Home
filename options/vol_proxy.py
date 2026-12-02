@@ -5,7 +5,8 @@ by the market's implied/realised ratio, observed on the same day:
 
     proxy_t = sigma_hist(stock)_t * VIX_t / sigma_hist(S&P 500)_t
 
-All inputs at date t use closes up to and including t (known at the close of t).
+With lag=1 (default, same point-in-time convention as data/clean_data.py), the value
+at session t uses closes up to t-1 only. lag=0 uses closes up to and including t.
 Fixed-premium scenarios (sigma_hist * (1 + premium)) are provided as a robustness check.
 """
 from __future__ import annotations
@@ -25,7 +26,7 @@ def realized_vol(close: pd.Series, window: int = VOL_WINDOW) -> pd.Series:
 
 
 def implied_vol_proxy(stock_close: pd.Series, vix: pd.Series, market_close: pd.Series,
-                      window: int = VOL_WINDOW) -> pd.DataFrame:
+                      window: int = VOL_WINDOW, lag: int = 1) -> pd.DataFrame:
     """Daily proxy of the stock's implied vol, with its components."""
     df = pd.concat({"stock": stock_close, "vix": vix, "market": market_close}, axis=1).dropna()
     out = pd.DataFrame(index=df.index)
@@ -34,7 +35,7 @@ def implied_vol_proxy(stock_close: pd.Series, vix: pd.Series, market_close: pd.S
     out["vix"] = df["vix"] / 100.0
     out["vol_premium_ratio"] = out["vix"] / out["market_rv"]
     out["iv_proxy"] = out["stock_rv"] * out["vol_premium_ratio"]
-    return out.dropna()
+    return out.shift(lag).dropna()
 
 
 def fixed_premium_scenarios(stock_rv: pd.Series, premia=FIXED_VOL_PREMIA) -> pd.DataFrame:

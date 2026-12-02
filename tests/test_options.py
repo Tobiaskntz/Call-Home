@@ -214,3 +214,20 @@ def test_run_analysis_end_to_end(tmp_path):
     assert set(model["scenario"]) == {"faible", "central", "fort"}
     # the fitted smile prices the synthetic chain almost exactly
     assert out["bs_vs_market"]["err_smile_pct"].abs().median() < 1.0
+
+
+def test_proxy_lag_shifts_by_one_session():
+    h = synthetic_histories()
+    p0 = implied_vol_proxy(h["close"], h["vix"], h["market"], lag=0)
+    p1 = implied_vol_proxy(h["close"], h["vix"], h["market"], lag=1)
+    d = p1.index[10]
+    assert p1.loc[d, "iv_proxy"] == pytest.approx(p0["iv_proxy"].shift(1).loc[d])
+
+
+def test_report_written(tmp_path):
+    from scripts.socle1_options import run_analysis
+
+    run_analysis(synthetic_chain(), synthetic_histories(), "TEST", ASOF,
+                 csv_dir=tmp_path / "csv", fig_dir=None)
+    text = (tmp_path / "socle1_report_TEST_2026-11-30.md").read_text()
+    assert "Zero-cost collar" in text and "| days |" in text
