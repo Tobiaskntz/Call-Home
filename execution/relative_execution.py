@@ -1,5 +1,5 @@
 """M3-R: benchmark-relative execution; no future information in risk estimates.
-Run: python -m execution.relative_execution [--lookback 63] [--grid]
+Run: python -m execution.relative_execution [--lookback 63] [--grid] [--matched]
 Default compares fixed T=252, rho=.01 (previous M3+ calibration), not a new optimum.
 """
 from dataclasses import dataclass
@@ -62,13 +62,14 @@ def optimize_relative(quantity, days, price, adv, sigma_impact, sigma_relative, 
                               average_factor=average_factor, participation_limit=participation_limit)
 
 
-def forecast_metrics(sales, price, adv, sigma_impact, sigma_relative, rho, y=.5, factor=2/3):
+def forecast_metrics(sales, price, adv, sigma_impact, sigma_relative, rho, y=.5, factor=2/3, *, sigma_absolute=None):
     """Evaluate both risk definitions for any given schedule at the same origin."""
     q = np.asarray(sales, dtype=float)
     inventory = np.cumsum(q[::-1])[::-1]
     gross = q.sum()*price
     impact = float(np.sum(price*q*factor*y*sigma_impact*np.sqrt(q/adv)))
-    absolute = float(price*sigma_impact*np.linalg.norm(inventory))
+    sigma_absolute = sigma_impact if sigma_absolute is None else sigma_absolute
+    absolute = float(price*sigma_absolute*np.linalg.norm(inventory))
     relative = float(price*sigma_relative*np.linalg.norm(inventory))
     return dict(forecast_impact_usd=impact, forecast_absolute_risk_usd=absolute,
                 forecast_relative_risk_usd=relative, objective_absolute_usd=impact+rho/gross*absolute**2,
@@ -101,8 +102,11 @@ def target_path(market, equity_weight=.6):
 
 def run(data, origins=None, *, lookback=63, horizons=(252,), rhos=(.01,),
         fixed_blocks=(1e6,1e9), adv_blocks=(10,), evaluation_days=252,
-        y=.5, factor=2/3, cap=.10, equity_weight=.6, progress=False):
-    """Paired historical study using the existing accounting and wealth engines."""
+        y=.5, factor=2/3, cap=.10, equity_weight=.6, progress=False, matched=False):
+    """Paired study. matched=True uses the same simple total-return sample for both risks.
+
+    Market impact always uses lagged vol_daily_20. Legacy mode is unchanged.
+    """
     from backtesting.historical_execution import windows, risk_metrics
     from execution.schedule import evaluate_schedule
     from execution.reinvestment import reinvest_60_40
@@ -118,27 +122,35 @@ def run(data, origins=None, *, lookback=63, horizons=(252,), rhos=(.01,),
             raise ValueError('Incomplete evaluation window')
         price = float(data.stock_close.iloc[j-1])
         adv, sigma = (float(market[k].iloc[0]) for k in ('adv_20','vol_daily_20'))
+        absolute_sigma = risk.stock_sigma if matched else sigma
+        absolute_model = 'M3plus_matched' if matched else 'M3plus'
         target = target_path(market,equity_weight)
         target_terminal = float(np.prod(1+target)-1)
         blocks = [(f'USD {v:g}',v/price) for v in fixed_blocks]+[(f'{m:g} ADV',m*adv) for m in adv_blocks]
         for block, q in blocks:
             for days in horizons:
                 for rho in rhos:
-                    for model in ('M3plus','M3R'):
+                    for model in (absolute_model,'M3R'):
+                        sigma_used = risk.relative_sigma if model=='M3R' else absolute_sigma
                         meta = dict(start=market.index[0],end=market.index[-1],split=split,block=block,
                             model=model,days=days,parameter=rho,lookback=lookback,estimate_end=risk.last_date,
                             initial_wealth=q*price,start_adv=adv,sigma_impact=sigma,
                             sigma_stock_sample=risk.stock_sigma,sigma_target=risk.target_sigma,
                             sigma_relative=risk.relative_sigma,stock_target_corr=risk.correlation,
                             y=y,average_factor=factor,cap=cap,target_terminal_return=target_terminal)
+                        if matched:
+                            meta.update(sigma_absolute=absolute_sigma, sigma_risk_used=sigma_used,
+                                        matched_risk=True,
+                                        matched_variance_ratio=(risk.relative_sigma/absolute_sigma)**2 if absolute_sigma>0 else np.nan)
                         try:
                             opt = optimize_relative(q,days,price,adv,sigma,
-                                risk.relative_sigma if model=='M3R' else sigma,rho,y,
+                                sigma_used,rho,y,
                                 average_factor=factor,participation_limit=cap)
                         except InfeasibleSchedule:
                             rows.append({**meta,'status':'infeasible','forecast_feasible':False})
                             continue
-                        f = forecast_metrics(opt.sales,price,adv,sigma,risk.relative_sigma,rho,y,factor)
+                        f = forecast_metrics(opt.sales,price,adv,sigma,risk.relative_sigma,rho,y,factor,
+                                             sigma_absolute=absolute_sigma)
                         objective = f['objective_relative_usd' if model=='M3R' else 'objective_absolute_usd']
                         if not np.isclose(objective,opt.objective_usd,rtol=1e-9,atol=1e-6):
                             raise RuntimeError('Forecast objective mismatch')
@@ -197,14 +209,19 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--lookback',type=int,default=63)
     p.add_argument('--grid',action='store_true',help='Recalibrate each family on 16 settings')
+    p.add_argument('--matched',action='store_true',help='Use matched risk estimation windows and total returns')
     args = p.parse_args()
     root = Path(__file__).resolve().parents[1]
     data = pd.read_csv(root/'data'/'processed'/f'{TICKER}_clean.csv',parse_dates=['Date']).set_index('Date').sort_index()
     result = run(data,lookback=args.lookback,horizons=HORIZONS if args.grid else (252,),
                  rhos=(.01,.1,1.,10.) if args.grid else (.01,),adv_blocks=(BLOCK_ADV_MULTIPLE,),
-                 equity_weight=EQUITY_WEIGHT,progress=True)
+                 equity_weight=EQUITY_WEIGHT,progress=True,matched=args.matched)
     summary = summarize(result)
     suffix = f'L{args.lookback}'+('_grid' if args.grid else '_fixed')
+    if args.matched:
+        suffix += '_matched'
+        summary['lookback'] = args.lookback
+        summary['matched_risk'] = True
     target = root/'results'/'csv'; target.mkdir(parents=True,exist_ok=True)
     result.to_csv(target/f'{TICKER}_relative_windows_{suffix}.csv',index=False)
     summary.to_csv(target/f'{TICKER}_relative_summary_{suffix}.csv',index=False)
