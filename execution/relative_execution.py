@@ -102,7 +102,8 @@ def target_path(market, equity_weight=.6):
 
 def run(data, origins=None, *, lookback=63, horizons=(252,), rhos=(.01,),
         fixed_blocks=(1e6,1e9), adv_blocks=(10,), evaluation_days=252,
-        y=.5, factor=2/3, cap=.10, equity_weight=.6, progress=False, matched=False):
+        y=.5, factor=2/3, cap=.10, equity_weight=.6, progress=False, matched=False,
+        fees_bps=0., realized_y=None):
     """Paired study. matched=True uses the same simple total-return sample for both risks.
 
     Market impact always uses lagged vol_daily_20. Legacy mode is unchanged.
@@ -110,6 +111,10 @@ def run(data, origins=None, *, lookback=63, horizons=(252,), rhos=(.01,),
     from backtesting.historical_execution import windows, risk_metrics
     from execution.schedule import evaluate_schedule
     from execution.reinvestment import reinvest_60_40
+    economic = realized_y is not None or fees_bps != 0.
+    realized_y = y if realized_y is None else realized_y
+    if not all(math.isfinite(v) and v >= 0 for v in (fees_bps, realized_y)):
+        raise ValueError('Invalid economic cost assumptions')
     if origins is None:
         origins = windows(data, evaluation_days=evaluation_days)
     if not origins or any(not 1 <= d <= evaluation_days for d in horizons):
@@ -138,6 +143,8 @@ def run(data, origins=None, *, lookback=63, horizons=(252,), rhos=(.01,),
                             sigma_stock_sample=risk.stock_sigma,sigma_target=risk.target_sigma,
                             sigma_relative=risk.relative_sigma,stock_target_corr=risk.correlation,
                             y=y,average_factor=factor,cap=cap,target_terminal_return=target_terminal)
+                        if economic:
+                            meta.update(realized_y=realized_y,fees_bps=fees_bps)
                         if matched:
                             meta.update(sigma_absolute=absolute_sigma, sigma_risk_used=sigma_used,
                                         matched_risk=True,
@@ -155,8 +162,8 @@ def run(data, origins=None, *, lookback=63, horizons=(252,), rhos=(.01,),
                         if not np.isclose(objective,opt.objective_usd,rtol=1e-9,atol=1e-6):
                             raise RuntimeError('Forecast objective mismatch')
                         m = market.iloc[:days]
-                        ledger, ex = evaluate_schedule(opt.sales,price,m.stock_close,m.adv_20,m.vol_daily_20,y,
-                            average_factor=factor,participation_limit=cap,allow_extrapolation=True,risk_sigma=sigma)
+                        ledger, ex = evaluate_schedule(opt.sales,price,m.stock_close,m.adv_20,m.vol_daily_20,realized_y,
+                            average_factor=factor,fees_bps=fees_bps,participation_limit=cap,allow_extrapolation=True,risk_sigma=sigma)
                         path,s = reinvest_60_40(ledger,market,price,equity_weight=equity_weight)
                         active = path.wealth_return-target
                         rows.append({**meta,**f,**s,**risk_metrics(path.wealth_return,market.risk_free_cc_prev),
