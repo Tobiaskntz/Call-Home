@@ -160,7 +160,9 @@ def combine_with_execution(hedges: pd.DataFrame, execution: pd.DataFrame) -> pd.
     a = a[a["block"].isin(h["block"].unique())][keys + ["shortfall_bps"]]
     m = h.merge(a, on=keys, how="inner", validate="many_to_one")
     m["is_bps"] = m["shortfall_bps"] - m["hedge_gain_bps"]
-    base = a.assign(hedge="none", is_bps=a["shortfall_bps"], hedge_gain_bps=0.0)
+    # unhedged baseline on exactly the windows / schedules that were hedged
+    base = a.merge(h[keys].drop_duplicates(), on=keys, how="inner")
+    base = base.assign(hedge="none", is_bps=base["shortfall_bps"], hedge_gain_bps=0.0)
     base = pd.concat([base.assign(scenario=s) for s in h["scenario"].unique()], ignore_index=True)
     return pd.concat([base, m[base.columns]], ignore_index=True)
 

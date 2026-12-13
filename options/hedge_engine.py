@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
+from typing import Callable, Optional
 
 import numpy as np
 import pandas as pd
@@ -80,10 +81,24 @@ class HedgeParams:
     commission: float = COMMISSION_PER_CONTRACT
     contract_size: int = CONTRACT_SIZE
     roll_sessions: int = ROLL_SESSIONS
+    # Layer 3: put ratio chosen at each roll from the observed state (M6), and ratchet
+    # (the put strike never decreases from one roll to the next).
+    rule: Optional[Callable[["RollState"], float]] = None
+    ratchet: bool = False
 
     def __post_init__(self):
         if self.model not in ("M4", "M5"):
             raise ValueError("model must be 'M4' or 'M5'")
+
+
+@dataclass(frozen=True)
+class RollState:
+    """Information available at the close of a roll date (no look-ahead)."""
+    spot: float
+    atm_vol: float
+    remaining_share: float      # shares still held / initial block
+    drawdown: float             # spot / running max since arrival - 1 (<= 0)
+    session: int                # path index
 
 
 @dataclass
@@ -98,20 +113,28 @@ class _Position:
 
 
 # --------------------------------------------------------------------------- strike rules
-def collar_strikes(S, T, r, q, atm, p: HedgeParams) -> tuple[float, float, float, float]:
-    """Return (Kp, Kc, put price, call price) at mid for one share. Kc is NaN for M4."""
+def collar_strikes(S, T, r, q, atm, p: HedgeParams, kp: float | None = None,
+                   with_flag: bool = False):
+    """Return (Kp, Kc, put price, call price) at mid for one share. Kc is NaN for M4.
+
+    kp: put strike imposed by a dynamic rule or a ratchet (default: put_ratio x S, listed).
+    with_flag: also return True when even an at-the-money call cannot finance the put
+    (zero cost impossible; the remaining premium is paid by the cash pocket).
+    """
     F = S * math.exp((r - q) * T)
     step = nice_step(S, p.step_pct)
-    kp = round_strike(p.put_ratio * S, step)
+    if kp is None:
+        kp = round_strike(p.put_ratio * S, step)
     put = bs(S, kp, T, r, q, p.smile.vol(kp, F, atm), False)
     if p.model == "M4":
-        return kp, np.nan, put, 0.0
+        return (kp, np.nan, put, 0.0, False) if with_flag else (kp, np.nan, put, 0.0)
 
     def gap(k):
         return bs(S, k, T, r, q, p.smile.vol(k, F, atm), True) - put
 
     lo, hi = max(S, kp), 4.0 * S
-    if gap(lo) <= 0:           # even an ATM call cannot finance the put: cap at the money
+    unfinanced = gap(lo) <= 0
+    if unfinanced:             # even an ATM call cannot finance the put: cap at the money
         kc_theo = lo
     elif gap(hi) > 0:
         kc_theo = hi
@@ -119,7 +142,7 @@ def collar_strikes(S, T, r, q, atm, p: HedgeParams) -> tuple[float, float, float
         kc_theo = brentq(gap, lo, hi, xtol=1e-6)
     kc = max(round_strike(kc_theo, step), step * math.ceil(S / step))  # listed, never below spot
     call = bs(S, kc, T, r, q, p.smile.vol(kc, F, atm), True)
-    return kp, kc, put, call
+    return (kp, kc, put, call, unfinanced) if with_flag else (kp, kc, put, call)
 
 
 # --------------------------------------------------------------------------- simulation
@@ -145,7 +168,9 @@ def simulate(dates: pd.DatetimeIndex, close: np.ndarray, sales: np.ndarray,
     pos = _Position()
     held = shares
     tot = dict(put_bought=0.0, call_sold=0.0, fees=0.0, settlement=0.0, closeouts=0.0,
-               rolls=0, put_itm_settlements=0, call_itm_settlements=0)
+               rolls=0, put_itm_settlements=0, call_itm_settlements=0,
+               unfinanced_rolls=0, unfinanced_cost=0.0, ratchet_binding=0, put_ratio_sum=0.0)
+    running_max = close[0]
     rows = []
 
     def tau(i):
@@ -174,7 +199,20 @@ def simulate(dates: pd.DatetimeIndex, close: np.ndarray, sales: np.ndarray,
         pos.expiry_date = (dates[pos.expiry] if pos.expiry < n_path
                            else dates[i] + pd.Timedelta(days=FALLBACK_CALENDAR_DAYS))
         T = (pos.expiry_date - dates[i]).days / 365.0
-        kp, kc, put, call = collar_strikes(close[i], T, r_price[i], q[i], atm_vol[i], p)
+        S = close[i]
+        ratio = p.put_ratio
+        if p.rule is not None:
+            ratio = p.rule(RollState(S, atm_vol[i], held / shares, S / running_max - 1.0, i))
+        kp = round_strike(ratio * S, nice_step(S, p.step_pct))
+        if p.ratchet and pos.strikes and kp < pos.strikes[-1][1]:
+            kp = pos.strikes[-1][1]
+            tot["ratchet_binding"] += 1
+        kp, kc, put, call, unfinanced = collar_strikes(S, T, r_price[i], q[i], atm_vol[i], p,
+                                                       kp=kp, with_flag=True)
+        if unfinanced and p.model == "M5":
+            tot["unfinanced_rolls"] += 1
+            tot["unfinanced_cost"] += held * max(put - call, 0.0)
+        tot["put_ratio_sum"] += kp / S
         pos.shares, pos.kp, pos.kc, pos.opened = held, kp, kc, i
         fee = fees_for(held, put, call)
         cash += held * (call - put) - fee
@@ -195,6 +233,7 @@ def simulate(dates: pd.DatetimeIndex, close: np.ndarray, sales: np.ndarray,
         fee_today = 0.0
         cash *= math.exp(r_accrual[i] * (dates[i] - dates[i - 1]).days / 365.0)
         S = close[i]
+        running_max = max(running_max, S)
 
         # 1. expiry: cash settlement on covered shares
         if pos.shares > 0 and i >= pos.expiry:
@@ -202,8 +241,8 @@ def simulate(dates: pd.DatetimeIndex, close: np.ndarray, sales: np.ndarray,
             call_pay = 0.0 if np.isnan(pos.kc) else max(S - pos.kc, 0.0)
             cash += pos.shares * (put_pay - call_pay)
             tot["settlement"] += pos.shares * (put_pay - call_pay)
-            tot["put_itm_settlements"] += put_pay > 0
-            tot["call_itm_settlements"] += call_pay > 0
+            tot["put_itm_settlements"] += put_pay > 1e-9 * S
+            tot["call_itm_settlements"] += call_pay > 1e-9 * S
             pos.shares = 0.0
 
         # 2. sales at the close and pro-rata close-out
@@ -245,6 +284,9 @@ def simulate(dates: pd.DatetimeIndex, close: np.ndarray, sales: np.ndarray,
         fees_bps=tot["fees"] * bps, rolls=tot["rolls"],
         put_itm_settlements=tot["put_itm_settlements"],
         call_itm_settlements=tot["call_itm_settlements"],
+        unfinanced_rolls=tot["unfinanced_rolls"], unfinanced_cost_bps=tot["unfinanced_cost"] * bps,
+        ratchet_binding=tot["ratchet_binding"],
+        mean_put_ratio=tot["put_ratio_sum"] / tot["rolls"] if tot["rolls"] else np.nan,
         first_put_strike_pct=pos.strikes[0][1] / close[0] if pos.strikes else np.nan,
         first_call_strike_pct=pos.strikes[0][2] / close[0] if pos.strikes else np.nan,
     )

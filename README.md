@@ -23,3 +23,5 @@ Raw market data, generated results and secrets should not be committed.
 Layer 1, options (Person B): `python -m scripts.socle1_options --ticker XXXX` — see docs/options_socle1.md.
 
 Layer 2, options (Person B): `python -m scripts.couche2_hedging` — see docs/options_socle2.md.
+
+Layer 3, options (Person B): `python -m scripts.couche3_hedging` — see docs/options_socle3.md.
