@@ -140,7 +140,9 @@ def test_backtest_and_combination(tmp_path):
 
     a = ok[["start", "split", "block", "model", "days", "parameter"]].drop_duplicates().assign(
         status="ok", shortfall_bps=10.0)
-    comb = combine_with_execution(res, a)
+    other_block = a.assign(block="USD 1e+09", shortfall_bps=999.0)   # must be ignored
+    comb = combine_with_execution(res, pd.concat([a, other_block]))
+    assert (comb["is_bps"] != 999.0).all()
     m4 = comb[(comb["hedge"] == "M4")]
     assert np.allclose(m4["is_bps"], 10.0 - m4["hedge_gain_bps"])
     assert (comb["hedge"] == "none").any()

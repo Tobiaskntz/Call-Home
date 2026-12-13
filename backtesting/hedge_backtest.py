@@ -154,9 +154,10 @@ def combine_with_execution(hedges: pd.DataFrame, execution: pd.DataFrame) -> pd.
     a = execution[(execution["status"] == "ok") & execution["model"].isin(["M2", "M3"])].copy()
     a["start"] = pd.to_datetime(a["start"])
     keys = ["start", "split", "block", "model", "days", "parameter"]
-    a = a[keys + ["shortfall_bps"]]
     h = hedges[hedges["status"] == "ok"].copy()
     h["start"] = pd.to_datetime(h["start"])
+    # same block definition on both sides (A also reports fixed-USD blocks)
+    a = a[a["block"].isin(h["block"].unique())][keys + ["shortfall_bps"]]
     m = h.merge(a, on=keys, how="inner", validate="many_to_one")
     m["is_bps"] = m["shortfall_bps"] - m["hedge_gain_bps"]
     base = a.assign(hedge="none", is_bps=a["shortfall_bps"], hedge_gain_bps=0.0)
