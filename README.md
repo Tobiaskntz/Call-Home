@@ -21,3 +21,5 @@ The modules are initial scaffolding, not implemented models. See docs/convention
 Raw market data, generated results and secrets should not be committed.
 
 Layer 1, options (Person B): `python -m scripts.socle1_options --ticker XXXX` — see docs/options_socle1.md.
+
+Layer 2, options (Person B): `python -m scripts.couche2_hedging` — see docs/options_socle2.md.

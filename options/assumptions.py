@@ -25,3 +25,11 @@ FIXED_VOL_PREMIA = (0.0, 0.10, 0.20)
 CONTRACT_SIZE = 100
 COMMISSION_PER_CONTRACT = 0.0      # USD; set e.g. 0.65 for a retail broker
 FRACTIONAL_CONTRACTS = True        # theoretical cash settlement: allow fractional contracts
+
+# Layer 2 fallbacks, used only if layer-1 results (results/csv/socle1_*_{TICKER}_*.csv)
+# are missing. Placeholders of the right order of magnitude for a 1-month AAPL smile;
+# replace with the measured values by running scripts/socle1_options.py first.
+FALLBACK_SMILE = {"faible": (-0.125, 0.30), "central": (-0.25, 0.60), "fort": (-0.375, 0.90)}
+FALLBACK_REL_SPREAD = {"put": 0.05, "call": 0.05}
+FALLBACK_STEP_PCT = 0.02
+LAYER2_TARGET_DAYS = 30   # layer-1 maturity whose smile, spreads and strike step are used
